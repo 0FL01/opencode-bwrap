@@ -1,0 +1,640 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+fail() {
+  printf 'ocbw: %s\n' "$*" >&2
+  exit 2
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+need_cmd bwrap
+need_cmd realpath
+need_cmd readlink
+need_cmd find
+need_cmd awk
+
+expand_path() {
+  local p="$1"
+  p="${p/#\~/$REAL_HOME}"
+  p="${p//\$HOME/$REAL_HOME}"
+  realpath -m "$p"
+}
+
+REAL_UID="$(id -u)"
+REAL_GID="$(id -g)"
+REAL_USER="$(id -un)"
+REAL_GROUP="$(id -gn)"
+REAL_HOME="$(realpath -m "${HOME:?HOME is not set}")"
+REAL_SHELL="${SHELL:-/usr/bin/bash}"
+
+case "$REAL_SHELL" in
+  /usr/bin/*|/bin/*|/usr/local/bin/*) ;;
+  *) REAL_SHELL="/usr/bin/bash" ;;
+esac
+
+WORKDIR="$(pwd -P)"
+WORKDIR="$(realpath -m "$WORKDIR")"
+
+# Opaque, deterministic, unique per-project path inside the sandbox.
+# Same workdir always produces the same hash; no storage needed.
+SANDBOX_WORKDIR="/workspace-$(printf '%s' "$WORKDIR" | sha256sum | head -c 8)"
+
+case "$WORKDIR" in
+  "/"|"/etc"|"/etc/"*|"/proc"|"/proc/"*|"/sys"|"/sys/"*|"/dev"|"/dev/"*|"/run"|"/run/"*|"/boot"|"/boot/"*|"/root"|"/root/"*|"/usr"|"/usr/"*|"/bin"|"/sbin"|"/lib"|"/lib64"|"$REAL_HOME")
+    fail "refusing unsafe workdir: $WORKDIR"
+    ;;
+esac
+
+# Global persistent OpenCode state.
+# These are the two important persistent folders:
+#   1. $OCBW_PERSIST_ROOT/home/.local/share/opencode  - auth, sessions, db, storage
+#   2. $OCBW_CONFIG_ROOT                              - global config: opencode.jsonc, agents, skills, plugins, profiles/config
+OCBW_PERSIST_ROOT="$(expand_path "${OCBW_PERSIST_ROOT:-$REAL_HOME/.local/share/ocbw}")"
+OCBW_CONFIG_ROOT="$(expand_path "${OCBW_CONFIG_ROOT:-$REAL_HOME/.config/ocbw}")"
+SANDBOX_HOME="$OCBW_PERSIST_ROOT/home"
+OPENCODE_SHARE_DIR="$SANDBOX_HOME/.local/share/opencode"
+OPENCODE_CONFIG_DIR="$OCBW_CONFIG_ROOT"
+OCBW_RUNTIME_DIR="$OCBW_PERSIST_ROOT/runtime"
+
+case "$OCBW_PERSIST_ROOT" in
+  "/"|"/etc"|"/etc/"*|"/proc"|"/proc/"*|"/sys"|"/sys/"*|"/dev"|"/dev/"*|"/run"|"/run/"*|"/boot"|"/boot/"*|"/root"|"/root/"*|"/usr"|"/usr/"*|"/bin"|"/sbin"|"/lib"|"/lib64"|"$REAL_HOME"|"$WORKDIR"|"$WORKDIR/"*)
+    fail "refusing unsafe OCBW_PERSIST_ROOT: $OCBW_PERSIST_ROOT"
+    ;;
+esac
+
+case "$OCBW_CONFIG_ROOT" in
+  "/"|"/etc"|"/etc/"*|"/proc"|"/proc/"*|"/sys"|"/sys/"*|"/dev"|"/dev/"*|"/run"|"/run/"*|"/boot"|"/boot/"*|"/root"|"/root/"*|"/usr"|"/usr/"*|"/bin"|"/sbin"|"/lib"|"/lib64"|"$REAL_HOME"|"$WORKDIR"|"$WORKDIR/"*)
+    fail "refusing unsafe OCBW_CONFIG_ROOT: $OCBW_CONFIG_ROOT"
+    ;;
+esac
+
+case "$WORKDIR" in
+  "$OCBW_PERSIST_ROOT"|"$OCBW_PERSIST_ROOT/"*)
+    fail "refusing to run inside ocbw persistent state: $OCBW_PERSIST_ROOT"
+    ;;
+esac
+
+PROTECTED_HOST_PATHS=(
+  "$OCBW_PERSIST_ROOT"
+  "$OCBW_CONFIG_ROOT"
+  "$REAL_HOME/.ssh"
+  "$REAL_HOME/ssh"
+  "$REAL_HOME/ai/ssh"
+  "$REAL_HOME/.gnupg"
+  "$REAL_HOME/.password-store"
+  "$REAL_HOME/.kube"
+  "$REAL_HOME/.aws"
+  "$REAL_HOME/.docker"
+  "$REAL_HOME/.config/gh"
+  "$REAL_HOME/.config/gcloud"
+  "$REAL_HOME/.local/share/keyrings"
+  "$REAL_HOME/.local/bin"
+  "$REAL_HOME/.config/opencode"
+  "$REAL_HOME/.local/share/opencode"
+  "$REAL_HOME/.local/state/opencode"
+  "$REAL_HOME/.cache/opencode"
+  "$REAL_HOME/.cargo"
+  "$REAL_HOME/.rustup"
+  "$REAL_HOME/.bun"
+  "$REAL_HOME/miniconda3"
+)
+
+for p in "${PROTECTED_HOST_PATHS[@]}"; do
+  p="$(realpath -m "$p")"
+
+  case "$WORKDIR" in
+    "$p"|"$p/"*)
+      fail "refusing to run inside protected path: $p"
+      ;;
+  esac
+
+  case "$p" in
+    "$WORKDIR/"*)
+      fail "workdir contains protected path: $p"
+      ;;
+  esac
+done
+
+for rel in .ssh ssh .gnupg .password-store .kube .aws .docker .config/gh .config/gcloud .local/share/keyrings; do
+  if [[ -e "$WORKDIR/$rel" ]]; then
+    fail "workdir contains protected path: $WORKDIR/$rel"
+  fi
+done
+
+init_root_dir() {
+  local name="$1"
+  local dir="$2"
+
+  if [[ -L "$dir" ]]; then
+    fail "$name must be a real directory, not a symlink: $dir"
+  fi
+  if [[ -e "$dir" && ! -d "$dir" ]]; then
+    fail "$name exists but is not a directory: $dir"
+  fi
+
+  mkdir -p -- "$dir"
+  dir="$(realpath -m "$dir")"
+
+  if [[ -L "$dir" || ! -d "$dir" ]]; then
+    fail "$name is not a safe directory: $dir"
+  fi
+
+  chmod 700 "$dir" 2>/dev/null || true
+}
+
+safe_mkdir_under() {
+  local base="$1"
+  shift
+
+  local target target_real rel cur part
+  local -a parts
+
+  base="$(realpath -m "$base")"
+
+  for target in "$@"; do
+    target_real="$(realpath -m "$target")"
+
+    case "$target_real" in
+      "$base"|"$base/"*) ;;
+      *) fail "path escapes safe root: $target" ;;
+    esac
+
+    rel="${target_real#"$base"}"
+    rel="${rel#/}"
+    cur="$base"
+
+    if [[ -L "$cur" || ! -d "$cur" ]]; then
+      fail "safe root is not a directory: $cur"
+    fi
+
+    [[ -z "$rel" ]] && continue
+
+    IFS='/' read -r -a parts <<< "$rel"
+
+    for part in "${parts[@]}"; do
+      cur="$cur/$part"
+
+      if [[ -L "$cur" ]]; then
+        fail "refusing symlink in safe path: $cur"
+      fi
+      if [[ -e "$cur" && ! -d "$cur" ]]; then
+        fail "safe path is not a directory: $cur"
+      fi
+
+      mkdir -p -- "$cur"
+    done
+  done
+}
+
+init_root_dir "OCBW_PERSIST_ROOT" "$OCBW_PERSIST_ROOT"
+init_root_dir "OCBW_CONFIG_ROOT" "$OCBW_CONFIG_ROOT"
+
+PROJECT_STATE="$WORKDIR/.ocbw"
+
+if [[ -L "$PROJECT_STATE" ]]; then
+  fail ".ocbw must be a real directory, not a symlink"
+fi
+if [[ -e "$PROJECT_STATE" && ! -d "$PROJECT_STATE" ]]; then
+  fail ".ocbw exists but is not a directory"
+fi
+
+mkdir -p -- "$PROJECT_STATE"
+PROJECT_STATE="$(realpath -m "$PROJECT_STATE")"
+
+if [[ "$PROJECT_STATE" != "$WORKDIR/.ocbw" ]]; then
+  fail "refusing suspicious .ocbw path: $PROJECT_STATE"
+fi
+
+chmod 700 "$PROJECT_STATE" 2>/dev/null || true
+
+safe_mkdir_under "$OCBW_PERSIST_ROOT" \
+  "$SANDBOX_HOME" \
+  "$OPENCODE_SHARE_DIR" \
+  "$OCBW_RUNTIME_DIR"
+
+safe_mkdir_under "$PROJECT_STATE" \
+  "$PROJECT_STATE/tmp" \
+  "$PROJECT_STATE/run" \
+  "$PROJECT_STATE/cache" \
+  "$PROJECT_STATE/cache/go-build" \
+  "$PROJECT_STATE/cache/npm" \
+  "$PROJECT_STATE/cache/bun" \
+  "$PROJECT_STATE/cache/pip" \
+  "$PROJECT_STATE/cache/pycache" \
+  "$PROJECT_STATE/opencode-state" \
+  "$PROJECT_STATE/opencode-cache" \
+  "$PROJECT_STATE/cargo/bin" \
+  "$PROJECT_STATE/go" \
+  "$PROJECT_STATE/npm-global/bin" \
+  "$PROJECT_STATE/bun/bin" \
+  "$PROJECT_STATE/conda/envs" \
+  "$PROJECT_STATE/conda/pkgs" \
+  "$PROJECT_STATE/python-user/bin"
+
+chmod 700 \
+  "$SANDBOX_HOME" \
+  "$OPENCODE_SHARE_DIR" \
+  "$OPENCODE_CONFIG_DIR" \
+  "$OCBW_RUNTIME_DIR" \
+  "$PROJECT_STATE/tmp" \
+  "$PROJECT_STATE/run" \
+  2>/dev/null || true
+
+# Keep .ocbw out of normal git noise.
+if [[ -d "$WORKDIR/.git/info" ]]; then
+  if ! grep -qxF '.ocbw/' "$WORKDIR/.git/info/exclude" 2>/dev/null; then
+    printf '\n# ocbw sandbox state\n.ocbw/\n' >> "$WORKDIR/.git/info/exclude" 2>/dev/null || true
+  fi
+fi
+
+SANDBOX_ETC="$OCBW_RUNTIME_DIR/etc"
+GITCONFIG="$OCBW_RUNTIME_DIR/gitconfig"
+
+if [[ -L "$GITCONFIG" ]]; then
+  fail "refusing symlink gitconfig: $GITCONFIG"
+fi
+
+cat > "$GITCONFIG" <<GITEOF
+[safe]
+	directory = $SANDBOX_WORKDIR
+GITEOF
+
+build_synthetic_etc() {
+  local tmp ca_src f alt target name d
+
+  if [[ -L "$SANDBOX_ETC" ]]; then
+    fail "refusing symlink synthetic etc: $SANDBOX_ETC"
+  fi
+
+  tmp="$OCBW_RUNTIME_DIR/etc.tmp.$$"
+  rm -rf -- "$tmp"
+
+  mkdir -p -- \
+    "$tmp/alternatives" \
+    "$tmp/ssl/certs/java" \
+    "$tmp/pki/tls/certs"
+
+  printf 'root:x:0:0:root:/root:/usr/bin/false\n' > "$tmp/passwd"
+  printf 'dev:x:%s:%s:dev:%s:/usr/bin/bash\n' \
+    "$REAL_UID" "$REAL_GID" "$SANDBOX_HOME" >> "$tmp/passwd"
+
+  printf 'root:x:0:\n' > "$tmp/group"
+  printf 'dev:x:%s:\n' "$REAL_GID" >> "$tmp/group"
+
+  cat > "$tmp/nsswitch.conf" <<'NSSWITCHEOF'
+passwd: files
+group: files
+shadow: files
+hosts: files dns
+networks: files
+protocols: files
+services: files
+ethers: files
+rpc: files
+NSSWITCHEOF
+
+  cat > "$tmp/hosts" <<'HOSTSEOF'
+127.0.0.1 localhost ocbw
+::1 localhost ip6-localhost ip6-loopback
+HOSTSEOF
+
+  if [[ -r /etc/resolv.conf ]]; then
+    awk '/^[[:space:]]*(nameserver|search|domain|options)[[:space:]]/ {print}' /etc/resolv.conf > "$tmp/resolv.conf" || true
+  fi
+  if [[ ! -s "$tmp/resolv.conf" ]]; then
+    printf 'nameserver 1.1.1.1\n' > "$tmp/resolv.conf"
+  fi
+
+  for f in services protocols rpc mime.types; do
+    if [[ -r "/etc/$f" ]]; then
+      cp -fL -- "/etc/$f" "$tmp/$f" 2>/dev/null || true
+    fi
+  done
+
+  if [[ -d /etc/alternatives ]]; then
+    while IFS= read -r -d '' alt; do
+      name="$(basename "$alt")"
+      target="$(readlink -f "$alt" 2>/dev/null || true)"
+
+      case "$target" in
+        /usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*)
+          ln -sfn -- "$target" "$tmp/alternatives/$name"
+          ;;
+      esac
+    done < <(find /etc/alternatives -maxdepth 1 -type l -print0 2>/dev/null || true)
+  fi
+
+  shopt -s nullglob
+  for d in /etc/java-*; do
+    [[ -d "$d" ]] || continue
+    cp -RL -- "$d" "$tmp/$(basename "$d")" 2>/dev/null || true
+  done
+  shopt -u nullglob
+
+  ca_src=""
+  for f in \
+    /etc/ssl/certs/ca-certificates.crt \
+    /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/ssl/ca-bundle.pem \
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+    /etc/ssl/cert.pem
+  do
+    if [[ -r "$f" ]]; then
+      ca_src="$f"
+      break
+    fi
+  done
+
+  if [[ -n "$ca_src" ]]; then
+    cp -fL -- "$ca_src" "$tmp/ssl/certs/ca-certificates.crt" 2>/dev/null || true
+    ln -sfn -- certs/ca-certificates.crt "$tmp/ssl/cert.pem"
+    ln -sfn -- ../../../ssl/certs/ca-certificates.crt "$tmp/pki/tls/certs/ca-bundle.crt"
+  fi
+
+  if [[ -r /etc/ssl/certs/java/cacerts ]]; then
+    cp -fL -- /etc/ssl/certs/java/cacerts "$tmp/ssl/certs/java/cacerts" 2>/dev/null || true
+  fi
+
+  if [[ -r /etc/ssl/openssl.cnf ]]; then
+    cp -fL -- /etc/ssl/openssl.cnf "$tmp/ssl/openssl.cnf" 2>/dev/null || true
+  fi
+
+  # Generic os-release to avoid leaking host distro identity.
+  cat > "$tmp/os-release" <<'OSREL'
+NAME="Linux"
+VERSION=""
+ID=linux
+PRETTY_NAME="Linux"
+HOME_URL=""
+BUG_REPORT_URL=""
+OSREL
+
+  rm -rf -- "$SANDBOX_ETC"
+  mv -- "$tmp" "$SANDBOX_ETC"
+}
+
+build_synthetic_etc
+
+# Binaries hidden inside the sandbox ("not installed").
+# An empty non-executable file is bind-mounted over each path so
+# which/type cannot find them and the shell reports "command not found".
+DENY_BIN="$OCBW_RUNTIME_DIR/.denied"
+rm -f "$DENY_BIN"
+: > "$DENY_BIN"
+chmod 444 "$DENY_BIN"
+
+# Wrapper for uname: only architecture (-m) passes through, everything else is masked.
+REAL_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
+FAKE_UNAME="$OCBW_RUNTIME_DIR/uname"
+rm -f "$FAKE_UNAME"
+cat > "$FAKE_UNAME" <<'UNAMEEOF'
+#!/usr/bin/env bash
+# Only -m/--machine (architecture) is allowed through.
+for a in "$@"; do
+  case "$a" in
+    -m|--machine) printf '%s\n' 'UNAME_ARCH' ; exit 0 ;;
+    *)            printf '%s\n' 'Linux'      ; exit 0 ;;
+  esac
+done
+# No flags = -s
+printf '%s\n' 'Linux'
+UNAMEEOF
+sed -i "s|UNAME_ARCH|${REAL_ARCH}|" "$FAKE_UNAME"
+chmod 755 "$FAKE_UNAME"
+
+DENIED_BINS=(
+  # SSH -- prevent reverse/direct tunnels.
+  ssh scp sftp ssh-copy-id ssh-keyscan
+  # Package managers -- prevent host system mutation.
+  apk apt apt-get apt-cache dnf pacman rpm yum zypper
+  # Network recon -- prevent host topology / connection discovery.
+  ss netstat ip ifconfig arp route tcpdump nmap traceroute
+  # Privilege escalation / namespace escape.
+  sudo su pkexec doas chroot nsenter
+  # System fingerprinting.
+  hostnamectl dmidecode lshw lsusb lspci lsblk blkid
+  # Debug / trace.
+  strace ltrace gdb perf
+)
+
+find_opencode() {
+  if [[ -n "${OCBW_OPENCODE:-}" ]]; then
+    printf '%s\n' "$OCBW_OPENCODE"
+    return 0
+  fi
+
+  command -v opencode 2>/dev/null || true
+}
+
+REAL_OPENCODE="$(find_opencode)"
+
+if [[ -z "${REAL_OPENCODE:-}" || ! -e "$REAL_OPENCODE" ]]; then
+  printf 'ocbw: cannot find opencode. Set OCBW_OPENCODE=/path/to/opencode\n' >&2
+  exit 1
+fi
+
+REAL_OPENCODE="$(readlink -f "$REAL_OPENCODE")"
+SELF="$(readlink -f "$0")"
+
+if [[ "$REAL_OPENCODE" == "$SELF" ]]; then
+  printf 'ocbw: opencode resolves to this wrapper; set OCBW_OPENCODE to the real binary\n' >&2
+  exit 1
+fi
+
+REAL_OPENCODE_DIR="$(dirname "$REAL_OPENCODE")"
+REAL_OPENCODE_BASE="$(basename "$REAL_OPENCODE")"
+OPENCODE_EXEC="$REAL_OPENCODE"
+OPENCODE_PATH="$REAL_OPENCODE_DIR"
+OPENCODE_STAGE=0
+
+case "$REAL_OPENCODE" in
+  /usr/*|/bin/*|/sbin/*|"$WORKDIR/"*) ;;
+  *)
+    OPENCODE_STAGE=1
+    OPENCODE_EXEC="/ocbw/opencode-dir/$REAL_OPENCODE_BASE"
+    OPENCODE_PATH="/ocbw/opencode-dir"
+    ;;
+esac
+
+DEFAULT_OPENCODE_CONFIG='{"permission":{"external_directory":"deny"}}'
+INLINE_OPENCODE_CONFIG="${OCBW_OPENCODE_CONFIG_CONTENT:-$DEFAULT_OPENCODE_CONFIG}"
+
+SANDBOX_PROJECT_STATE="$SANDBOX_WORKDIR/.ocbw"
+
+PATH_IN="$SANDBOX_PROJECT_STATE/cargo/bin:$SANDBOX_PROJECT_STATE/npm-global/bin:$SANDBOX_PROJECT_STATE/bun/bin:$SANDBOX_PROJECT_STATE/python-user/bin:/opt/dev/conda/bin:/opt/dev/cargo/bin:/opt/dev/bun/bin:$OPENCODE_PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+args=(
+  --unshare-user
+  --disable-userns
+  --unshare-pid
+  --unshare-ipc
+  --unshare-uts
+  --hostname ocbw
+  --die-with-parent
+  --new-session
+  --clearenv
+
+  --proc /proc
+  --dev /dev
+
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin
+  --symlink usr/sbin /sbin
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+
+  # No host /etc mount. Synthetic /etc only.
+  --ro-bind "$SANDBOX_ETC" /etc
+
+  --dir /run
+  --dir /var
+  --symlink ../run /var/run
+  --dir /sys
+  --tmpfs /tmp
+  --tmpfs /var/tmp
+  --dir /ocbw
+
+  # Main project: read-write, mounted at a unique opaque path.
+  --bind "$WORKDIR" "$SANDBOX_WORKDIR"
+
+  # Sandbox HOME at a neutral path to avoid leaking real home.
+  --dir /home/dev
+  --dir /home/dev/.config
+  --bind "$OPENCODE_CONFIG_DIR" /home/dev/.config/opencode
+
+  --dir /home/dev/.local
+  --dir /home/dev/.local/share
+  --bind "$OPENCODE_SHARE_DIR" /home/dev/.local/share/opencode
+
+  --dir /home/dev/.local/state
+  --bind "$PROJECT_STATE/opencode-state" /home/dev/.local/state/opencode
+
+  --dir /home/dev/.cache
+  --bind "$PROJECT_STATE/opencode-cache" /home/dev/.cache/opencode
+
+  # Read-only development toolchains under a neutral path.
+  --dir /opt/dev
+  --ro-bind-try "$REAL_HOME/.cargo/bin" /opt/dev/cargo/bin
+  --ro-bind-try "$REAL_HOME/.rustup" /opt/dev/rustup
+  --ro-bind-try "$REAL_HOME/miniconda3" /opt/dev/conda
+  --ro-bind-try "$REAL_HOME/.bun" /opt/dev/bun
+
+  # Git config generated specifically for the sandbox.
+  --ro-bind "$GITCONFIG" /ocbw/gitconfig
+)
+
+# Hide DENIED_BINS: overlay non-executable stub over each binary.
+for _b in "${DENIED_BINS[@]}"; do
+  for _p in "/usr/bin/$_b" "/usr/sbin/$_b"; do
+    if [[ -e "$_p" ]]; then
+      args+=(--ro-bind "$DENY_BIN" "$_p")
+    fi
+  done
+done
+
+# Replace uname with a wrapper that only reveals architecture.
+args+=(--ro-bind "$FAKE_UNAME" /usr/bin/uname)
+
+if [[ "$OPENCODE_STAGE" == "1" ]]; then
+  args+=(--ro-bind-try "$REAL_OPENCODE_DIR" /ocbw/opencode-dir)
+fi
+
+# Explicit secret/env passthrough only.
+# Example:
+#   OCBW_PASS_ENV="ANTHROPIC_API_KEY,OPENAI_API_KEY" ocbw
+if [[ -n "${OCBW_PASS_ENV:-}" ]]; then
+  IFS=',' read -r -a pass_env_names <<< "$OCBW_PASS_ENV"
+
+  for name in "${pass_env_names[@]}"; do
+    name="${name//[[:space:]]/}"
+    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+
+    if [[ -v "$name" ]]; then
+      args+=(--setenv "$name" "${!name}")
+    fi
+  done
+fi
+
+for name in \
+  TERM COLORTERM LANG LC_ALL LC_CTYPE LC_MESSAGES TZ \
+  HTTP_PROXY HTTPS_PROXY NO_PROXY \
+  http_proxy https_proxy no_proxy
+do
+  if [[ -v "$name" && -n "${!name}" ]]; then
+    args+=(--setenv "$name" "${!name}")
+  fi
+done
+
+if [[ -s "$SANDBOX_ETC/ssl/certs/ca-certificates.crt" ]]; then
+  args+=(
+    --setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt
+    --setenv REQUESTS_CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
+    --setenv CURL_CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
+    --setenv NODE_EXTRA_CA_CERTS /etc/ssl/certs/ca-certificates.crt
+  )
+fi
+
+args+=(
+  --setenv HOME /home/dev
+  --setenv USER "dev"
+  --setenv LOGNAME "dev"
+  --setenv SHELL "/usr/bin/bash"
+  --setenv PATH "$PATH_IN"
+
+  --setenv XDG_CONFIG_HOME /home/dev/.config
+  --setenv XDG_DATA_HOME /home/dev/.local/share
+  --setenv XDG_STATE_HOME /home/dev/.local/state
+  --setenv XDG_CACHE_HOME /home/dev/.cache
+  --setenv XDG_RUNTIME_DIR "$SANDBOX_PROJECT_STATE/run"
+
+  --setenv TMPDIR "$SANDBOX_PROJECT_STATE/tmp"
+
+  --setenv GIT_CONFIG_GLOBAL /ocbw/gitconfig
+
+  --setenv CARGO_HOME "$SANDBOX_PROJECT_STATE/cargo"
+  --setenv RUSTUP_HOME /opt/dev/rustup
+  --setenv CARGO_TARGET_DIR "$SANDBOX_WORKDIR/target"
+
+  --setenv GOPATH "$SANDBOX_PROJECT_STATE/go"
+  --setenv GOMODCACHE "$SANDBOX_PROJECT_STATE/go/pkg/mod"
+  --setenv GOCACHE "$SANDBOX_PROJECT_STATE/cache/go-build"
+
+  --setenv NPM_CONFIG_PREFIX "$SANDBOX_PROJECT_STATE/npm-global"
+  --setenv NPM_CONFIG_CACHE "$SANDBOX_PROJECT_STATE/cache/npm"
+
+  --setenv BUN_INSTALL "$SANDBOX_PROJECT_STATE/bun"
+  --setenv BUN_CONFIG_CACHE_DIR "$SANDBOX_PROJECT_STATE/cache/bun"
+
+  --setenv CONDA_ENVS_PATH "$SANDBOX_PROJECT_STATE/conda/envs"
+  --setenv CONDA_PKGS_DIRS "$SANDBOX_PROJECT_STATE/conda/pkgs"
+
+  --setenv PYTHONUSERBASE "$SANDBOX_PROJECT_STATE/python-user"
+  --setenv PIP_CACHE_DIR "$SANDBOX_PROJECT_STATE/cache/pip"
+  --setenv PYTHONPYCACHEPREFIX "$SANDBOX_PROJECT_STATE/cache/pycache"
+
+  --setenv OPENCODE_CONFIG_CONTENT "$INLINE_OPENCODE_CONFIG"
+  --setenv OCBW_PROJECT_ROOT "$SANDBOX_WORKDIR"
+  --setenv OCBW_PERSIST_ROOT "$OCBW_PERSIST_ROOT"
+  --setenv OCBW_OPENCODE_SHARE_DIR "$OPENCODE_SHARE_DIR"
+  --setenv OCBW_OPENCODE_CONFIG_DIR "$OPENCODE_CONFIG_DIR"
+
+  --chdir "$SANDBOX_WORKDIR"
+)
+
+if [[ "${1:-}" == "--shell" ]]; then
+  shift
+
+  if [[ "$#" -gt 0 ]]; then
+    cmd=("$@")
+  else
+    cmd=("/usr/bin/bash" "-l")
+  fi
+else
+  cmd=("$OPENCODE_EXEC" "$@")
+fi
+
+exec bwrap "${args[@]}" -- "${cmd[@]}"
